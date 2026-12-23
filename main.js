@@ -127,9 +127,17 @@ async function waitFor(js, timeout = 15000) {
   throw new Error('Timed out waiting for x.com')
 }
 
+// X's web app comes in two layouts: the old one (data-testid markers, Draft.js
+// editor) and the late-2026 redesign (no testids, a plain textarea). Every
+// selector below tries the old marker first, then the redesign's.
+const NAV_ROUTES = ['home', 'explore', 'notifications', 'messages', 'search', 'settings', 'compose', 'i', 'jobs']
 const DETECT_HANDLE = `(() => {
   const a = document.querySelector('[data-testid="AppTabBar_Profile_Link"]')
   if (a) return a.getAttribute('href').slice(1)
+  // Redesign: your profile is the one nav link that is a bare /<handle>.
+  const own = [...document.querySelectorAll('nav a[href]')].map(a => a.getAttribute('href'))
+    .find(h => /^\\/[A-Za-z0-9_]{1,15}$/.test(h) && !${JSON.stringify(NAV_ROUTES)}.includes(h.slice(1).toLowerCase()))
+  if (own) return own.slice(1)
   // Logged out, /home redirects to the "/" landing page (or a login flow).
   const landing = location.pathname === '/' && document.body.innerText.trim().length > 20
   if (landing || /login|\\/i\\/flow/.test(location.pathname)) return '__LOGGED_OUT__'
@@ -143,43 +151,63 @@ async function detectHandle() {
   return handle
 }
 
+// Finds the composer on /home. Old layout: Draft.js editor + tweetButtonInline.
+// Redesign: a <textarea> in a form whose only button with visible text is Post.
+const COMPOSER = `(() => {
+  const old = document.querySelector('[data-testid="tweetTextarea_0"]')
+  if (old) return { el: old, button: document.querySelector('[data-testid="tweetButtonInline"]'), old: true }
+  const el = document.querySelector('form textarea')
+  if (!el) return null
+  const button = [...el.closest('form').querySelectorAll('button')].filter(b => b.innerText.trim() && !b.getAttribute('aria-label')).pop()
+  return { el, button, old: false }
+})()`
+const composerText = `(c => c && (c.old ? c.el.innerText : c.el.value).trim())(${COMPOSER})`
+
 async function postTweet(text) {
   if (!handle) throw new Error('Not logged in to X')
   await goto('https://x.com/home')
-  const editor = '[data-testid="tweetTextarea_0"]'
-  await waitFor(`!!document.querySelector('${editor}')`)
-  // A synthetic paste is what X's Draft.js editor handles most reliably (keeps newlines).
+  await waitFor(`!!${COMPOSER}`)
   await exec(`(() => {
-    const el = document.querySelector('${editor}')
-    el.focus()
-    const dt = new DataTransfer()
-    dt.setData('text/plain', ${JSON.stringify(text)})
-    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }))
+    const c = ${COMPOSER}
+    c.el.focus()
+    if (c.old) {
+      // A synthetic paste is what Draft.js handles most reliably (keeps newlines).
+      const dt = new DataTransfer()
+      dt.setData('text/plain', ${JSON.stringify(text)})
+      c.el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }))
+    } else {
+      // React tracks the textarea's value, so set it through the native setter.
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(c.el, ${JSON.stringify(text)})
+      c.el.dispatchEvent(new Event('input', { bubbles: true }))
+    }
   })()`)
-  await waitFor(`(() => {
-    const b = document.querySelector('[data-testid="tweetButtonInline"]')
-    return b && b.getAttribute('aria-disabled') !== 'true'
-  })()`, 5000).catch(() => { throw new Error('X did not accept the text (editor may have changed)') })
-  await exec(`document.querySelector('[data-testid="tweetButtonInline"]').click()`)
-  // Success = X clears the editor. A failure (duplicate, rate limit) leaves it and shows a toast.
+  await waitFor(`(c => c && c.button && !c.button.disabled && c.button.getAttribute('aria-disabled') !== 'true')(${COMPOSER})`, 5000)
+    .catch(() => { throw new Error('X did not accept the text (its composer may have changed)') })
+  await exec(`${COMPOSER}.button.click()`)
+  // Success = X clears the composer. A failure (duplicate, rate limit) leaves it and shows a toast.
   try {
-    await waitFor(`document.querySelector('${editor}')?.innerText.trim() === ''`, 15000)
+    await waitFor(`${composerText} === ''`, 15000)
   } catch {
-    const toast = await exec(`document.querySelector('[data-testid="toast"]')?.innerText || ''`).catch(() => '')
+    const toast = await exec(`(document.querySelector('[data-testid="toast"], [role="alert"], [role="status"]')?.innerText || '').trim()`).catch(() => '')
     throw new Error(toast || 'Post did not go through')
   }
 }
 
+// A tweet id is a snowflake: its top bits are milliseconds since X's epoch, so
+// the post time is exact even when the page shows only "6m" or "Nov 16".
+const SNOWFLAKE_TIME = `id => new Date(Number(BigInt(id) >> 22n) + 1288834974657).toISOString()`
+
 async function fetchMyTweets() {
   if (!handle) return []
   await goto(`https://x.com/${handle}`)
-  await waitFor(`document.querySelectorAll('article[data-testid="tweet"]').length > 0`).catch(() => {})
+  await waitFor(`document.querySelectorAll('article').length > 0`).catch(() => {})
   await sleep(800) // let the first batch finish rendering
   const own = `/${handle.toLowerCase()}/status/`
-  const tweets = (await exec(`[...document.querySelectorAll('article[data-testid="tweet"]')].map(a => {
-    const t = a.querySelector('time')
-    const href = t?.closest('a')?.getAttribute('href') || ''
-    return { text: a.querySelector('[data-testid="tweetText"]')?.innerText || '', at: t?.getAttribute('datetime'), url: 'https://x.com' + href }
+  const tweets = (await exec(`[...document.querySelectorAll('article')].map(a => {
+    const href = (a.querySelector('time')?.closest('a') || a.querySelector('a[href*="/status/"]'))?.getAttribute('href') || ''
+    const id = (href.match(/\\/status\\/(\\d+)/) || [])[1]
+    const body = a.querySelector('[data-testid="tweetText"]') || a.querySelector('[lang]') || a.querySelector('div.text-body.font-normal.text-primary')
+    return { text: body?.innerText || '', at: id ? (${SNOWFLAKE_TIME})(id) : null, url: 'https://x.com' + href.replace(/\\/(photo|video|analytics).*$/, '') }
   }).filter(t => t.url.toLowerCase().includes(${JSON.stringify(own)}))`)) || []
   tweets.sort((a, b) => (b.at || '').localeCompare(a.at || ''))
   try { fs.writeFileSync(cacheFile(), JSON.stringify(tweets)) } catch {}
@@ -283,7 +311,8 @@ function createBar() {
     fullscreenable: false, hasShadow: false, backgroundColor: '#00000000',
     webPreferences: { preload: path.join(__dirname, 'preload.js') },
   })
-  bar.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+  // By default this turns the app into a dock-less UI element; keep the dock icon.
+  bar.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
   bar.loadFile('index.html', { hash: 'bar' })
   bar.on('blur', () => bar.hide())
 }
