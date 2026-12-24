@@ -371,7 +371,7 @@ function setupDrafter() {
   drafter = createDrafter({
     dir: app.getPath('userData'),
     settings,
-    getContext: () => ({ handle, pastTweets: readCache().slice(0, 15).map(t => t.text) }),
+    getContext: () => ({ handle, pastTweets: readCache().slice(0, 30).map(t => t.text) }),
     onChange: drafts => send('drafts', drafts),
   })
 }

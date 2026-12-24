@@ -53,12 +53,23 @@ async function readActivity(repos, seen) {
       if (email) args.push(`--author=${email}`)
       args.push(seen[repo] ? `${seen[repo]}..HEAD` : '--since=24 hours ago')
       const log = await run('git', args).catch(() => '')
-      return { repo, name: path.basename(repo), head, log: log.slice(0, 5000) }
+      return { repo, name: path.basename(repo), head, about: describeLocal(repo), log: log.slice(0, 5000) }
     } catch {
       return null // not a git repo, or no commits yet
     }
   }))
   return results.filter(Boolean)
+}
+
+// A one-line "what is this" for a local repo: package.json's description, else
+// the README's first line of prose.
+function describeLocal(repo) {
+  try { const d = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).description; if (d) return d } catch {}
+  try {
+    const readme = fs.readFileSync(path.join(repo, 'README.md'), 'utf8')
+    const line = readme.split('\n').map(l => l.replace(/<[^>]+>|[*_`]/g, '').trim()).find(l => l.length > 20 && !/^[#!\[|>-]/.test(l))
+    return line ? line.slice(0, 200) : ''
+  } catch { return '' }
 }
 
 // Your GitHub activity since `since`: commits in repos you own (public and
@@ -83,9 +94,12 @@ async function readGithub({ since, skip, excludeOrgs }) {
   const safe = (owner, isPrivate) => owner === me || (!isPrivate && !excluded.has(owner.toLowerCase()))
 
   const byRepo = new Map()
-  const add = (repo, oss, line) => {
+  const add = (repo, oss, line, info = {}) => {
     const r = byRepo.get(repo) || { name: repo, oss, lines: [] }
-    r.lines.push(line); byRepo.set(repo, r)
+    r.lines.push(line)
+    if (info.about) r.about = info.about
+    if (info.url) r.url = info.url
+    byRepo.set(repo, r)
   }
 
   // Pull requests you opened or got merged in the window (not ones that only got comments).
@@ -97,7 +111,8 @@ async function readGithub({ since, skip, excludeOrgs }) {
     const what = merged && isoSeconds(new Date(merged)) > since ? 'PR merged' : isoSeconds(new Date(opened)) > since ? 'opened PR' : null
     if (!what) continue
     prRepos.add(repo)
-    add(repo, true, `- ${what}: ${pr.title.trim()}${pr.body ? `\n  ${pr.body.trim().replace(/\s+/g, ' ').slice(0, 300)}` : ''}`)
+    const body = (pr.body || '').replace(/<!--[\s\S]*?-->|- \[[ x]\] [^\n]*|#+ *(Type|Description|Related|Checklist)\b/gi, '').replace(/\s+/g, ' ').trim()
+    add(repo, true, `- ${what} (${pr.html_url}): ${pr.title.trim()}${body ? `\n  ${body.slice(0, 400)}` : ''}`, { url: `https://github.com/${repo}` })
   }
 
   // Forks and mirrors repeat the same commit; keep it once, preferring the repo
@@ -111,12 +126,22 @@ async function readGithub({ since, skip, excludeOrgs }) {
     const mine = it.repository.owner.login === me
     const repo = mine ? it.repository.name : it.repository.full_name
     if (mine && skip.includes(repo)) continue
-    add(repo, !mine, `- ${it.commit.message.trim()}`)
+    // Your private repos have no public link; public ones can be linked.
+    add(repo, !mine, `- ${it.commit.message.trim()}`, { about: it.repository.description, url: it.repository.private ? null : it.repository.html_url })
+  }
+
+  // Repos you only have PRs in come without a description; fetch them all in
+  // one GraphQL request so drafts don't have to guess what the project is.
+  const missing = [...byRepo.values()].filter(r => !r.about && r.name.includes('/'))
+  if (missing.length) {
+    const fields = missing.map((r, i) => { const [o, n] = r.name.split('/'); return `r${i}: repository(owner: ${JSON.stringify(o)}, name: ${JSON.stringify(n)}) { description }` })
+    const res = await run(gh, ['api', 'graphql', '-f', `query={ ${fields.join(' ')} }`]).then(JSON.parse).catch(() => null)
+    missing.forEach((r, i) => { r.about = res?.data?.[`r${i}`]?.description || '' })
   }
 
   const times = [...commits.map(it => it.commit.committer.date), ...prs.map(pr => pr.updated_at)].map(t => isoSeconds(new Date(t)))
   const latest = times.reduce((a, b) => (b > a ? b : a), since)
-  return { latest, activity: [...byRepo.values()].map(r => ({ name: r.name, oss: r.oss, log: r.lines.join('\n').slice(0, 5000) })) }
+  return { latest, activity: [...byRepo.values()].map(r => ({ name: r.name, oss: r.oss, about: r.about, url: r.url, log: r.lines.join('\n').slice(0, 5000) })) }
 }
 
 const isoSeconds = d => d.toISOString().replace(/\.\d+Z$/, 'Z')
@@ -125,30 +150,52 @@ function buildPrompt({ handle, pastTweets, activity }) {
   const voice = pastTweets.length
     ? pastTweets.map(t => `<tweet>${t}</tweet>`).join('\n')
     : '(no past tweets yet: write casual, lowercase-leaning, first person)'
-  const work = activity.map(a => `## ${a.name}${a.oss ? ' (open source: someone else\'s public project they contributed to)' : ''}\n${a.log}`).join('\n\n')
-  return `You draft build-in-public tweets for ${handle ? '@' + handle : 'a developer'}.
-
-Here is what they shipped recently (their own commits and pull requests, per project):
+  const work = activity.map(a => [
+    `<project name="${a.name}">`,
+    a.about && `What it is: ${a.about}`,
+    a.oss ? `Someone else's open source project; they contributed to it.` : `Their own project.`,
+    a.url ? `Public, link: ${a.url}` : `Private: no link exists, don't invent one.`,
+    a.log,
+    '</project>',
+  ].filter(Boolean).join('\n')).join('\n\n')
+  return `You help ${handle ? '@' + handle : 'a developer'} build in public on X. Below is what they worked on recently, and their past tweets.
 
 ${work}
 
-Here are some of their past tweets, for voice only:
+Their past tweets (match this voice):
 ${voice}
 
-Write 1 or 2 tweet drafts about this work. Rules:
-- Each under 260 characters. First person. Sound like the past tweets, not like marketing.
-- Be concrete: name the actual thing built, the bug hit, or the lesson learned. A specific detail beats a summary.
-- For open source contributions, name the project and say what the contribution does ("got a PR merged into X that ..."). Don't claim to own or maintain someone else's project.
-- No hashtags. No "excited to announce". No emojis unless the past tweets use them. No thread numbering.
-- Never mention employers, clients, customers, internal systems, credentials, or anything that reads as confidential.
-- If the work is too trivial to be worth a tweet (typos, formatting, version bumps), write nothing.
+Pick the one or two things a stranger scrolling X would actually find interesting, and draft a tweet for each. Different topics, not two takes on one. Don't retell anything the past tweets already said: if they already posted about it, only draft something genuinely new since.
 
-Output each draft wrapped in <draft></draft> tags and nothing else.`
+How a good draft reads:
+- Like telling a dev friend what happened today. Lead with the problem, the surprise, the mistake, or the question. Not with "I shipped", "Opened a PR adding", or "X now does Y".
+- The best material is what was hard, what they got wrong, what they didn't expect, or a call for help or feedback. Self-deprecating beats impressive.
+- One idea per tweet. At most one number, and only if it's surprising and the reader can tell why it matters. No lists of features, no before/after benchmark chains.
+- The reader has never heard of the project. Unless the past tweets already talk about it, say what it is in a few plain words the first time it's named, e.g. "Cutline (version control for video edits)". Skip internal module or function names a stranger wouldn't know, or explain them in plain words.
+- For open source: humble and specific. "Sent a PR to Effect so you can hash a file without loading it all into memory" is fine; don't make it sound like a big deal, don't say merged unless it was.
+- A link only when it helps and it's given above (a public repo or the PR). Never link a private project.
+- Under 260 characters, plain sentences a reader gets on the first pass. First person. No hashtags, no "excited to", no "game changer", no emojis unless the past tweets use them.
+- Never mention employers, clients, customers, internal systems, credentials, or anything that reads as confidential.
+
+If nothing here would interest a stranger (chores, version bumps, status notes, tiny fixes), write nothing.
+
+Output each draft as <draft project="NAME">text</draft>, with NAME exactly as in the project tag it's about, and nothing else.`
 }
 
-const parseDrafts = out => [...out.matchAll(/<draft>([\s\S]*?)<\/draft>/g)]
-  .map(m => m[1].trim())
-  .filter(t => t && [...t].length <= 280)
+const MAX_CHARS = 280
+const parseDrafts = out => [...out.matchAll(/<draft(?:\s+project="([^"]*)")?>([\s\S]*?)<\/draft>/g)]
+  .map(m => ({ project: m[1], text: m[2].trim() }))
+  .filter(d => d.text)
+const tooLong = d => [...d.text].length > MAX_CHARS
+
+// Drafts over X's limit get one shortening pass instead of being thrown away.
+async function fitDrafts(drafts, cwd) {
+  if (!drafts.some(tooLong)) return drafts
+  const out = await askClaude(`Shorten each of these tweet drafts to under 250 characters. Keep the voice, the story, and the one detail that makes it interesting; cut the rest. Output each as <draft project="NAME">text</draft> with the same NAME, and nothing else.
+
+${drafts.filter(tooLong).map(d => `<draft project="${d.project || ''}">${d.text}</draft>`).join('\n')}`, cwd).catch(() => '')
+  return [...drafts.filter(d => !tooLong(d)), ...parseDrafts(out)].filter(d => !tooLong(d))
+}
 
 function createDrafter({ dir, settings, getContext, onChange }) {
   const file = path.join(dir, 'drafts.json')
@@ -180,7 +227,9 @@ function createDrafter({ dir, settings, getContext, onChange }) {
       const activity = [...all.filter(a => a.log), ...(gh ? gh.activity : [])]
       if (!activity.length) { markSeen(); return 0 }
       const out = await askClaude(buildPrompt({ ...getContext(), activity }), dir)
-      const added = parseDrafts(out).map(t => make(t, activity.map(a => a.name).join(', ')))
+      const names = activity.map(a => a.name)
+      // Each draft is labelled with the project it's about; fall back to all of them.
+      const added = (await fitDrafts(parseDrafts(out), dir)).map(d => make(d.text, names.includes(d.project) ? d.project : names.join(', ')))
       markSeen()
       const keep = force ? list().filter(d => !activity.some(a => d.source.split(', ').includes(a.name))) : list()
       if (added.length) save([...keep, ...added])
