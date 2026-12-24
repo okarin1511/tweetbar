@@ -443,11 +443,11 @@
           row.append(info, rm); list.append(row)
         }
       }
-      // Your commits in repos your personal GitHub account owns; org repos are skipped.
-      const drawGithub = ({ on, login, error }) => {
+      // Your repos plus public open source; excluded orgs and others' private repos are skipped.
+      const drawGithub = ({ on, login, error, excludeOrgs }) => {
         p.querySelector('.gh i').textContent = !on ? 'off'
           : error ? error
-          : (login ? '@' + login + ' · ' : '') + 'repos you own, public and private · org repos skipped'
+          : (login ? '@' + login + ' · ' : '') + 'your repos + public open source · skips ' + excludeOrgs.join(', ') + ' and others’ private repos'
         const b = p.querySelector('.gh button'); b.textContent = on ? 'turn off' : 'turn on'
         b.onclick = async () => drawGithub(await tb.toggleGithub(!on))
       }

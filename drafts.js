@@ -8,6 +8,9 @@ const path = require('path')
 const fs = require('fs')
 
 const MODEL = 'sonnet'
+// GitHub orgs whose repos never feed drafts, public or private: your employer's.
+// Override with `githubExcludeOrgs` in settings.json.
+const EXCLUDE_ORGS = ['chatdaddy']
 const CLAUDE_TIMEOUT_MS = 180000
 
 const run = (cmd, args) => new Promise((resolve, reject) =>
@@ -58,24 +61,62 @@ async function readActivity(repos, seen) {
   return results.filter(Boolean)
 }
 
-// Your commits on GitHub since `since`, from repos owned by your personal account
-// (public and private). Org repos are left out on purpose: that's usually your
-// employer's code. GitHub search only indexes default branches. One request,
-// capped at 50 commits. Repos named in `skip` are already read locally.
+// Your GitHub activity since `since`: commits in repos you own (public and
+// private), plus commits and pull requests in other people's *public* repos, so
+// open source work counts. Never read: orgs in `excludeOrgs` (your employer's,
+// even its public repos) and anyone else's private repos (client work).
+// GitHub search only indexes default branches, which is where merged open
+// source work lands. Three fixed requests, 50 results each.
 let ghLogin = null
-async function readGithub(since, skip) {
+async function readGithub({ since, skip, excludeOrgs }) {
   const gh = await findBin('gh')
   if (!ghLogin) ghLogin = await run(gh, ['api', 'user', '--jq', '.login'])
-  const q = `author:${ghLogin} user:${ghLogin} merge:false committer-date:>${since}`
-  const out = await run(gh, ['api', '-X', 'GET', 'search/commits', '-f', `q=${q}`, '-f', 'sort=committer-date', '-f', 'per_page=50'])
-  const items = JSON.parse(out).items || []
+  const me = ghLogin, notOrgs = excludeOrgs.map(o => `-org:${o}`).join(' ')
+  const search = (kind, q, sort) => run(gh, ['api', '-X', 'GET', `search/${kind}`, '-f', `q=${q}`, '-f', `sort=${sort}`, '-f', 'per_page=50'])
+    .then(out => JSON.parse(out).items || [])
+  const [own, others, prs] = await Promise.all([
+    search('commits', `author:${me} user:${me} merge:false committer-date:>${since}`, 'committer-date'),
+    search('commits', `author:${me} -user:${me} ${notOrgs} is:public merge:false committer-date:>${since}`, 'committer-date'),
+    search('issues', `type:pr author:${me} -user:${me} ${notOrgs} is:public updated:>${since}`, 'updated'),
+  ])
+  const excluded = new Set(excludeOrgs.map(o => o.toLowerCase()))
+  const safe = (owner, isPrivate) => owner === me || (!isPrivate && !excluded.has(owner.toLowerCase()))
+
   const byRepo = new Map()
-  for (const it of items) {
-    const name = it.repository.name
-    if (!skip.includes(name)) byRepo.set(name, [...(byRepo.get(name) || []), `- ${it.commit.message.trim()}`])
+  const add = (repo, oss, line) => {
+    const r = byRepo.get(repo) || { name: repo, oss, lines: [] }
+    r.lines.push(line); byRepo.set(repo, r)
   }
-  const latest = items.map(it => isoSeconds(new Date(it.commit.committer.date))).reduce((a, b) => (b > a ? b : a), since)
-  return { latest, activity: [...byRepo].map(([name, lines]) => ({ name, log: lines.join('\n').slice(0, 5000) })) }
+
+  // Pull requests you opened or got merged in the window (not ones that only got comments).
+  const prRepos = new Set()
+  for (const pr of prs) {
+    const repo = pr.repository_url.split('/repos/')[1], owner = repo.split('/')[0]
+    if (!safe(owner, false)) continue
+    const merged = pr.pull_request?.merged_at, opened = pr.created_at
+    const what = merged && isoSeconds(new Date(merged)) > since ? 'PR merged' : isoSeconds(new Date(opened)) > since ? 'opened PR' : null
+    if (!what) continue
+    prRepos.add(repo)
+    add(repo, true, `- ${what}: ${pr.title.trim()}${pr.body ? `\n  ${pr.body.trim().replace(/\s+/g, ' ').slice(0, 300)}` : ''}`)
+  }
+
+  // Forks and mirrors repeat the same commit; keep it once, preferring the repo
+  // you also have PRs in (the real upstream).
+  const commits = [...own, ...others].filter(it => safe(it.repository.owner.login, it.repository.private))
+    .sort((a, b) => prRepos.has(b.repository.full_name) - prRepos.has(a.repository.full_name))
+  const seenSha = new Set()
+  for (const it of commits) {
+    if (seenSha.has(it.sha)) continue
+    seenSha.add(it.sha)
+    const mine = it.repository.owner.login === me
+    const repo = mine ? it.repository.name : it.repository.full_name
+    if (mine && skip.includes(repo)) continue
+    add(repo, !mine, `- ${it.commit.message.trim()}`)
+  }
+
+  const times = [...commits.map(it => it.commit.committer.date), ...prs.map(pr => pr.updated_at)].map(t => isoSeconds(new Date(t)))
+  const latest = times.reduce((a, b) => (b > a ? b : a), since)
+  return { latest, activity: [...byRepo.values()].map(r => ({ name: r.name, oss: r.oss, log: r.lines.join('\n').slice(0, 5000) })) }
 }
 
 const isoSeconds = d => d.toISOString().replace(/\.\d+Z$/, 'Z')
@@ -84,10 +125,10 @@ function buildPrompt({ handle, pastTweets, activity }) {
   const voice = pastTweets.length
     ? pastTweets.map(t => `<tweet>${t}</tweet>`).join('\n')
     : '(no past tweets yet: write casual, lowercase-leaning, first person)'
-  const work = activity.map(a => `## ${a.name}\n${a.log}`).join('\n\n')
+  const work = activity.map(a => `## ${a.name}${a.oss ? ' (open source: someone else\'s public project they contributed to)' : ''}\n${a.log}`).join('\n\n')
   return `You draft build-in-public tweets for ${handle ? '@' + handle : 'a developer'}.
 
-Here is what they shipped recently (their own git commits, per project):
+Here is what they shipped recently (their own commits and pull requests, per project):
 
 ${work}
 
@@ -97,6 +138,7 @@ ${voice}
 Write 1 or 2 tweet drafts about this work. Rules:
 - Each under 260 characters. First person. Sound like the past tweets, not like marketing.
 - Be concrete: name the actual thing built, the bug hit, or the lesson learned. A specific detail beats a summary.
+- For open source contributions, name the project and say what the contribution does ("got a PR merged into X that ..."). Don't claim to own or maintain someone else's project.
 - No hashtags. No "excited to announce". No emojis unless the past tweets use them. No thread numbering.
 - Never mention employers, clients, customers, internal systems, credentials, or anything that reads as confidential.
 - If the work is too trivial to be worth a tweet (typos, formatting, version bumps), write nothing.
@@ -122,13 +164,13 @@ function createDrafter({ dir, settings, getContext, onChange }) {
   function scan({ force = false } = {}) {
     if (busy) return busy
     busy = (async () => {
-      const { draftRepos = [], seen = {}, githubOn = true, githubSince } = settings.read()
+      const { draftRepos = [], seen = {}, githubOn = true, githubSince, githubExcludeOrgs = EXCLUDE_ORGS } = settings.read()
       const all = await readActivity(draftRepos, force ? {} : seen)
       // GitHub is optional (teammates may not have `gh`), so a failure there is
       // recorded for the sources panel instead of failing the whole scan.
       const since = force || !githubSince ? isoSeconds(new Date(Date.now() - 24 * 3600e3)) : githubSince
       const gh = githubOn
-        ? await readGithub(since, draftRepos.map(r => path.basename(r)))
+        ? await readGithub({ since, skip: draftRepos.map(r => path.basename(r)), excludeOrgs: githubExcludeOrgs })
           .then(r => { github = { login: ghLogin, error: null }; return r }, err => { github = { login: ghLogin, error: err.message }; return null })
         : null
       const markSeen = () => settings.write({
@@ -153,7 +195,7 @@ function createDrafter({ dir, settings, getContext, onChange }) {
     add: (text, source = 'agent') => save([...list(), make(String(text).trim(), source)]),
     remove: id => save(list().filter(d => d.id !== id)),
     get: id => list().find(d => d.id === id),
-    githubStatus: () => ({ on: settings.read().githubOn !== false, ...github }),
+    githubStatus: () => ({ on: settings.read().githubOn !== false, excludeOrgs: settings.read().githubExcludeOrgs || EXCLUDE_ORGS, ...github }),
   }
 }
 
