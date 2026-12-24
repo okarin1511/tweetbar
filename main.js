@@ -210,6 +210,10 @@ async function fetchMyTweets() {
     return { text: body?.innerText || '', at: id ? (${SNOWFLAKE_TIME})(id) : null, url: 'https://x.com' + href.replace(/\\/(photo|video|analytics).*$/, '') }
   }).filter(t => t.url.toLowerCase().includes(${JSON.stringify(own)}))`)) || []
   tweets.sort((a, b) => (b.at || '').localeCompare(a.at || ''))
+  // Nothing on the page when the cache has tweets means the profile didn't load
+  // (slow x.com, rate limit, stalled tab), not that you deleted them all. Keep
+  // the cache: it drives the streak, the drafts' voice, and the daily nudge.
+  if (!tweets.length && readCache().length) throw new Error('Could not read your profile; showing cached tweets')
   try { fs.writeFileSync(cacheFile(), JSON.stringify(tweets)) } catch {}
   return tweets
 }
