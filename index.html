@@ -402,7 +402,8 @@
       render()
     })
     tb.on('status', s => {
-      if (s.error) return status(s.error, true)
+      // A sync that fails never sends 'tweets', so put the button back ourselves.
+      if (s.error) { $('refreshBtn')?.classList.remove('on'); return status(s.error, true) }
       handle = s.handle
       $('who').innerHTML = handle ? '<span class="at">@</span>' + handle.replace(/[<>&]/g, '') : 'not logged in'
       $('sub').textContent = handle ? 'build log' : 'log in to x.com in chrome, then refresh'
@@ -462,6 +463,7 @@
     // Pick which Chrome window (= profile) is logged in to X. The list refreshes
     // while open, so a window you open in Chrome shows up without a restart.
     tb.on('pick', ({ reason, windows }) => {
+      $('refreshBtn')?.classList.remove('on')
       document.querySelector('.picker')?.remove()
       const p = document.createElement('div'); p.className = 'picker'
       p.innerHTML = '<small>connect chrome</small><h3></h3><p>tweetbar adds one background tab at the end of that window and uses your existing X login. Nothing else opens.</p><div class="wins"></div><p class="hint"></p>'
