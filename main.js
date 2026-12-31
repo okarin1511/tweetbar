@@ -254,10 +254,11 @@ function post(text) {
   })
 }
 
+const disconnect = () => { handle = null; send('status', { handle: null }) }
+
 // Ask which Chrome window (profile) to use. `reason` is shown above the list.
+// Opening the picker alone keeps you connected; callers that lost X drop it first.
 async function askForProfile(reason) {
-  handle = null
-  send('status', { handle: null })
   const windows = await listChromeWindows()
   send('pick', { reason, windows })
 }
@@ -272,9 +273,10 @@ function connect() {
     // Our tab is in a profile that isn't logged in to X: drop it and ask.
     await closeOurTab()
     settings.write({ sourceWindowId: 0 })
+    disconnect()
     await askForProfile('That Chrome profile isn’t logged in to X. Pick another window.')
   }).catch(err => {
-    if (err.message.includes(NEED_PROFILE)) return askForProfile('Which Chrome window is logged in to X?')
+    if (err.message.includes(NEED_PROFILE)) { disconnect(); return askForProfile('Which Chrome window is logged in to X?') }
     send('status', { error: err.message })
   }).catch(err => send('status', { error: err.message }))
 }

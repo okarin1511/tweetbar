@@ -490,7 +490,16 @@
         tb.listWindows().then(show).catch(() => {})
       }, 2000)
       show(windows)
+      // Already connected (you clicked profile): let it be closed without switching.
+      if (handle) {
+        const close = () => { clearInterval(poll); p.remove(); box.focus() }
+        const row = Object.assign(document.createElement('div'), { className: 'row-btns' })
+        const cancel = Object.assign(document.createElement('button'), { textContent: 'cancel', onclick: close })
+        row.append(cancel); p.append(row)
+        p.addEventListener('keydown', e => { if (e.key === 'Escape') close() })
+      }
       document.body.append(p)
+      p.querySelector('.row-btns button')?.focus()
     })
 
 
